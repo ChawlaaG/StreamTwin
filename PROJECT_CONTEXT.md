@@ -1,6 +1,6 @@
 # StreamTwin - Context & Chronological Work Log
 
-> **Last Updated**: 2026-11-16 09:18:00  
+> **Last Updated**: 2026-12-11 09:59:00  
 > **Status**: Active / Production Release Ready (v1.3.3 - Code 28)  
 
 ---
@@ -29,6 +29,12 @@ StreamTwin is a native Android live-streaming companion and client built for str
 ---
 
 ## 🕒 4. Chronological Work Log (Latest on Top)
+
+### 📅 [2026-12-11 09:59:00] - Privacy Site API, Publisher & WCAG 2.1 AA Update (Batch 3A)
+- **Goal / Request**: Update `privacy_site/index.html` to disclose YouTube Data API v3, Kick, and custom RTMP endpoints alongside Twitch, link the full `streamtwin-legal` portal, add legal developer name (`Manish Chawla`) and email (`chawlaag@github.com`), and enforce `:focus-visible`.
+- **What Was Done**:
+  - Updated [`privacy_site/index.html`](file:///F:/Client%20Projects/StreamTwin/privacy_site/index.html) with explicit API/endpoint disclosures (YouTube Data API v3, Twitch, Kick, custom RTMP), cross-links to `https://chawlaag.github.io/streamtwin-legal/`, publisher details (`Manish Chawla (ChawlaaG)`, `chawlaag@github.com`), accessible contrast colors, and `:focus-visible` keyboard outlines.
+- **Files Modified / Created**: [`privacy_site/index.html`](file:///F:/Client%20Projects/StreamTwin/privacy_site/index.html), [`PROJECT_CONTEXT.md`](file:///F:/Client%20Projects/StreamTwin/PROJECT_CONTEXT.md).
 
 ### 📅 [2026-11-16 09:18:00] - Account & Data Deletion Compliance Implementation (v1.3.3 - Code 28)
 - **Goal / Request**: Implement Play Store User Data policy compliance for in-app account & data deletion: add a clear "Disconnect Accounts & Delete App Data" button wiping all stored OAuth tokens, account emails, and stream keys from `SecureStorageManager`. Bump version to 28 (`1.3.3`) and build `bundleRelease`.

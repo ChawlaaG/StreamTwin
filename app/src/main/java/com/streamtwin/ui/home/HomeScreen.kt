@@ -54,6 +54,7 @@ import com.streamtwin.ui.clip.ClipViewModel
 import com.streamtwin.service.ClipModeService
 import com.streamtwin.service.FloatingOverlayService
 import android.media.projection.MediaProjectionManager
+import kotlinx.coroutines.launch
 
 /**
  * Represents the currently selected mode on the Home screen.
@@ -85,6 +86,8 @@ fun HomeScreen(
     val aspectRatio by viewModel.aspectRatio.collectAsState()
     val streamHealth by viewModel.streamHealth.collectAsState()
 
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
     var showStreamSettings by remember { mutableStateOf(false) }
     var showCategorySheet by remember { mutableStateOf(false) }
     var isSyncing by remember { mutableStateOf(false) }
@@ -153,6 +156,7 @@ fun HomeScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshReadiness()
                 // If permissions revoked while backgrounded, boot to permissions screen
                 val hasOverlay = Settings.canDrawOverlays(context)
                 val requiredPermissions = buildList {
@@ -195,9 +199,22 @@ fun HomeScreen(
         } else {
             isSyncing = true
             viewModel.updateStreamTitle(localTitle)
-            viewModel.syncSettingsWithTwitch(localTitle, selectedGameId) {
+            viewModel.syncSettingsWithTwitch(localTitle, selectedGameId) { synced ->
                 isSyncing = false
-                onNavigateToLive()
+                if (synced) {
+                    onNavigateToLive()
+                } else {
+                    coroutineScope.launch {
+                        val res = snackbarHostState.showSnackbar(
+                            message = "Twitch sync failed. Your session may have expired — reconnect in Settings.",
+                            actionLabel = "Settings",
+                            duration = SnackbarDuration.Long
+                        )
+                        if (res == SnackbarResult.ActionPerformed) {
+                            onNavigateToSettings()
+                        }
+                    }
+                }
             }
         }
     }
@@ -241,6 +258,7 @@ fun HomeScreen(
 
     // --- Main Scaffold ---
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -1043,6 +1061,8 @@ fun StreamSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
                 .padding(24.dp)
                 .verticalScroll(rememberScrollState())
         ) {
@@ -1163,6 +1183,8 @@ fun CategorySelectionSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.8f)
+                .imePadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 24.dp)
         ) {
             Text("Select Category", fontFamily = Manrope, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = OnSurface)

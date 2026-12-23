@@ -1,7 +1,9 @@
 package com.streamtwin
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -76,17 +78,19 @@ class MainActivity : ComponentActivity() {
         val uri = intent?.data ?: return
         
         if (uri.scheme == "com.streamtwin" || uri.scheme == "streamtwin" || (uri.scheme == "https" && uri.host == "localhost")) {
-            // Implicit grant flow appends tokens as fragment, not query parameter
-            // e.g. com.streamtwin://callback#access_token=foo... or ?access_token=foo...
-            val fragment = uri.fragment
-            val params = fragment?.split("&")?.mapNotNull {
-                val parts = it.split("=")
-                if (parts.size == 2) parts[0] to parts[1] else null
+            val fragmentParams = uri.fragment?.split("&")?.mapNotNull {
+                val parts = it.split("=", limit = 2)
+                if (parts.size == 2) Uri.decode(parts[0]) to Uri.decode(parts[1]) else null
             }?.toMap() ?: emptyMap()
-            
-            val token = params["access_token"] ?: uri.getQueryParameter("access_token")
+
+            val token = fragmentParams["access_token"] ?: uri.getQueryParameter("access_token")
+            val incomingState = fragmentParams["state"] ?: uri.getQueryParameter("state")
             if (token != null) {
-                viewModel.handleTwitchAuthToken(token)
+                if (viewModel.verifyAndConsumeTwitchOAuthState(incomingState)) {
+                    viewModel.handleTwitchAuthToken(token)
+                } else {
+                    Toast.makeText(this, "Twitch login security check failed. Please try again.", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }

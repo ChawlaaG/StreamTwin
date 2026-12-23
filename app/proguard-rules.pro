@@ -20,3 +20,18 @@
 
 # Hilt & Dagger
 -keep,allowobfuscation,allowshrinking interface dagger.hilt.internal.GeneratedComponent
+
+# Keep DisplayBase internal audio/projection fields accessed by MultiRtmpDisplay for mix volume scaling
+-keepclassmembers class com.pedro.library.base.DisplayBase {
+    private final com.pedro.encoder.input.audio.MicrophoneManager microphoneManager;
+    private android.media.projection.MediaProjection mediaProjection;
+    private com.pedro.encoder.audio.AudioEncoder audioEncoder;
+    private boolean audioInitialized;
+}
+
+# Strip verbose/debug/info logs from release builds
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+}

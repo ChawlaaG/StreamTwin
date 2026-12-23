@@ -1,5 +1,6 @@
 package com.streamtwin.di
 
+import com.streamtwin.BuildConfig
 import com.streamtwin.data.remote.TwitchApiService
 import com.streamtwin.util.AppConfig
 import dagger.Module
@@ -20,7 +21,12 @@ object NetworkModule {
     @Singleton
     fun provideOkHttpClient(): OkHttpClient {
         val loggingInterceptor = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
+            level = if (BuildConfig.DEBUG) {
+                HttpLoggingInterceptor.Level.BASIC
+            } else {
+                HttpLoggingInterceptor.Level.NONE
+            }
+            redactHeader("Authorization")
         }
         return OkHttpClient.Builder()
             .addInterceptor(loggingInterceptor)

@@ -89,10 +89,7 @@ class AppLaunchMonitorService : Service() {
                             val isOurApp = foregroundPackage == packageName
                             if (lastOverlayPackage != null && !isOurApp) {
                                 Log.d(TAG, "Switching out of game to $foregroundPackage - removing overlay")
-                                val stopIntent = Intent(this@AppLaunchMonitorService, FloatingOverlayService::class.java).apply {
-                                    action = "STOP_OVERLAY"
-                                }
-                                startService(stopIntent)
+                                FloatingOverlayService.stop(this@AppLaunchMonitorService)
                                 lastOverlayPackage = null
                             } else if (isOurApp) {
                                 Log.d(TAG, "StreamTwin in foreground temporarily — keeping overlay alive for ${lastOverlayPackage}")

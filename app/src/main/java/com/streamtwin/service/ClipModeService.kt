@@ -1683,9 +1683,7 @@ class ClipModeService : Service() {
         // Only kill the overlay on an explicit user-initiated stop (not on MediaProjection crash)
         if (isExplicitStop) {
             try {
-                startService(Intent(this, FloatingOverlayService::class.java).apply {
-                    action = "STOP_OVERLAY"
-                })
+                FloatingOverlayService.stop(this)
             } catch (e: Exception) {
                 Log.w("ClipModeService", "Could not stop overlay: ${e.message}")
             }

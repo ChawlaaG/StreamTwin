@@ -90,13 +90,22 @@ class HomeViewModel @Inject constructor(
         val kickEnabled = streamDataStore.kickEnabledFlow.first()
 
         val twitchReady = twitchEnabled && !_streamKey.isNullOrEmpty()
-        val youtubeReady = youtubeEnabled && secureStorageManager.youtubeAccessToken.isNotEmpty()
+        val youtubeReady = youtubeEnabled && (
+            secureStorageManager.youtubeAccessToken.isNotEmpty() ||
+                secureStorageManager.youtubeStreamKey.isNotEmpty()
+            )
         val kickReady = kickEnabled && secureStorageManager.kickStreamKey.isNotEmpty()
                 && secureStorageManager.kickRtmpUrl.isNotEmpty()
 
         val anyReady = twitchReady || youtubeReady || kickReady
         Log.d(TAG, "refreshStreamKeyReadiness: twitch=$twitchReady, youtube=$youtubeReady, kick=$kickReady → anyReady=$anyReady")
         _isStreamKeyReady.value = anyReady
+    }
+
+    fun refreshReadiness() {
+        viewModelScope.launch {
+            refreshStreamKeyReadiness()
+        }
     }
 
     private fun fetchTopCategories() {

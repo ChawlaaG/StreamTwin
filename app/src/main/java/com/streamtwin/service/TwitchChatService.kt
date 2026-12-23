@@ -2,6 +2,7 @@ package com.streamtwin.service
 
 import android.app.Service
 import android.content.Intent
+import android.os.Binder
 import android.os.IBinder
 import android.util.Log
 import com.streamtwin.data.local.StreamTwinSecurePrefs
@@ -144,5 +145,14 @@ class TwitchChatService : Service() {
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    inner class LocalBinder : Binder() {
+        fun startChat() = connectToChat()
+    }
+
+    private val binder = LocalBinder()
+
+    override fun onBind(intent: Intent?): IBinder {
+        connectToChat()
+        return binder
+    }
 }

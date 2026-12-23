@@ -100,6 +100,11 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun generateTwitchOAuthState(): String = securePrefs.generateAndSaveOAuthState()
+
+    fun verifyAndConsumeTwitchOAuthState(state: String?): Boolean =
+        securePrefs.consumeAndVerifyOAuthState(state)
+
     fun requestStartMode(mode: String) {
         _startModeRequests.tryEmit(mode)
     }

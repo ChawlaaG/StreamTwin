@@ -2,6 +2,8 @@ package com.streamtwin.ui.connect
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -12,9 +14,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.outlined.Bolt
-import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SmartDisplay
 import androidx.compose.material.icons.outlined.Videocam
@@ -47,7 +49,8 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConnectScreen(
-    onAuthSuccess: () -> Unit
+    onAuthSuccess: () -> Unit,
+    onNavigateToSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val mainViewModel: MainViewModel = hiltViewModel()
@@ -61,6 +64,7 @@ fun ConnectScreen(
     val continueEnabled = isTwitchConnected || isYouTubeConnected || isKickConnected
 
     var showTwitchWebView by remember { mutableStateOf(false) }
+    var twitchOAuthState by remember { mutableStateOf("") }
     var showKickSheet by remember { mutableStateOf(false) }
     var showYouTubeSheet by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -142,63 +146,105 @@ fun ConnectScreen(
     }
 
     if (showTwitchWebView) {
+        BackHandler { showTwitchWebView = false }
         val authUrl = "${AppConfig.TWITCH_AUTH_URL}" +
                 "?client_id=${AppConfig.TWITCH_CLIENT_ID}" +
-                "&redirect_uri=${AppConfig.TWITCH_REDIRECT_URI}" +
+                "&redirect_uri=${Uri.encode(AppConfig.TWITCH_REDIRECT_URI)}" +
                 "&response_type=token" +
-                "&scope=channel:read:stream_key+user:read:email+chat:read+chat:edit+channel:manage:broadcast"
+                "&scope=channel:read:stream_key+user:read:email+chat:read+chat:edit+channel:manage:broadcast" +
+                "&state=${Uri.encode(twitchOAuthState)}"
 
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                android.webkit.WebView(ctx).apply {
-                    layoutParams = android.view.ViewGroup.LayoutParams(
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.loadWithOverviewMode = true
-                    settings.useWideViewPort = true
-                    settings.userAgentString = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-
-                    webChromeClient = android.webkit.WebChromeClient()
-                    webViewClient = object : android.webkit.WebViewClient() {
-                        private fun checkAndHandleRedirect(url: String): Boolean {
-                            if (url.startsWith(AppConfig.TWITCH_REDIRECT_URI) ||
-                                url.startsWith("https://localhost") ||
-                                url.startsWith("com.streamtwin://") ||
-                                url.startsWith("streamtwin://")
-                            ) {
-                                val fragment = Uri.parse(url).fragment
-                                val token = fragment?.split("&")?.firstOrNull { it.startsWith("access_token=") }?.substringAfter("=")
-                                if (token != null) {
-                                    mainViewModel.handleTwitchAuthToken(token)
-                                }
-                                showTwitchWebView = false
-                                return true
-                            }
-                            return false
-                        }
-
-                        override fun shouldOverrideUrlLoading(view: android.webkit.WebView?, request: android.webkit.WebResourceRequest?): Boolean {
-                            val url = request?.url?.toString() ?: return false
-                            if (checkAndHandleRedirect(url)) return true
-                            return super.shouldOverrideUrlLoading(view, request)
-                        }
-
-                        override fun onPageStarted(view: android.webkit.WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                            if (url != null && checkAndHandleRedirect(url)) {
-                                view?.stopLoading()
-                                return
-                            }
-                            super.onPageStarted(view, url, favicon)
-                        }
-                    }
-                    loadUrl(authUrl)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Background)
+                .systemBarsPadding()
+                .imePadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Connect Twitch",
+                    fontFamily = Manrope,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = OnSurface,
+                    modifier = Modifier.padding(start = 8.dp)
+                )
+                IconButton(onClick = { showTwitchWebView = false }) {
+                    Icon(Icons.Default.Close, contentDescription = "Close Twitch Login", tint = OnSurface)
                 }
             }
-        )
+
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                factory = { ctx ->
+                    android.webkit.WebView(ctx).apply {
+                        layoutParams = android.view.ViewGroup.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.loadWithOverviewMode = true
+                        settings.useWideViewPort = true
+                        settings.userAgentString = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+                        webChromeClient = android.webkit.WebChromeClient()
+                        webViewClient = object : android.webkit.WebViewClient() {
+                            private fun checkAndHandleRedirect(url: String): Boolean {
+                                if (url.startsWith(AppConfig.TWITCH_REDIRECT_URI) ||
+                                    url.startsWith("https://localhost") ||
+                                    url.startsWith("com.streamtwin://") ||
+                                    url.startsWith("streamtwin://")
+                                ) {
+                                    val parsed = Uri.parse(url)
+                                    val fragmentParams = parsed.fragment?.split("&")?.mapNotNull {
+                                        val parts = it.split("=", limit = 2)
+                                        if (parts.size == 2) Uri.decode(parts[0]) to Uri.decode(parts[1]) else null
+                                    }?.toMap() ?: emptyMap()
+
+                                    val token = fragmentParams["access_token"] ?: parsed.getQueryParameter("access_token")
+                                    val incomingState = fragmentParams["state"] ?: parsed.getQueryParameter("state")
+                                    if (token != null) {
+                                        if (mainViewModel.verifyAndConsumeTwitchOAuthState(incomingState)) {
+                                            mainViewModel.handleTwitchAuthToken(token)
+                                        } else {
+                                            Toast.makeText(ctx, "Twitch login security check failed. Please try again.", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                    showTwitchWebView = false
+                                    return true
+                                }
+                                return false
+                            }
+
+                            override fun shouldOverrideUrlLoading(view: android.webkit.WebView?, request: android.webkit.WebResourceRequest?): Boolean {
+                                val url = request?.url?.toString() ?: return false
+                                if (checkAndHandleRedirect(url)) return true
+                                return super.shouldOverrideUrlLoading(view, request)
+                            }
+
+                            override fun onPageStarted(view: android.webkit.WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                if (url != null && checkAndHandleRedirect(url)) {
+                                    view?.stopLoading()
+                                    return
+                                }
+                                super.onPageStarted(view, url, favicon)
+                            }
+                        }
+                        loadUrl(authUrl)
+                    }
+                }
+            )
+        }
         return
     }
 
@@ -206,24 +252,17 @@ fun ConnectScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "STREAMTWIN",
-                            fontFamily = Manrope,
-                            fontWeight = FontWeight.Black,
-                            fontSize = 18.sp,
-                            color = Primary,
-                            letterSpacing = 0.2.em
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = { }) {
-                        Icon(imageVector = Icons.Outlined.GridView, contentDescription = "Menu", tint = Primary)
-                    }
+                    Text(
+                        text = "STREAMTWIN",
+                        fontFamily = Manrope,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 18.sp,
+                        color = Primary,
+                        letterSpacing = 0.2.em
+                    )
                 },
                 actions = {
-                    IconButton(onClick = { }) {
+                    IconButton(onClick = onNavigateToSettings) {
                         Icon(imageVector = Icons.Outlined.Settings, contentDescription = "Settings", tint = Primary)
                     }
                 },
@@ -269,7 +308,10 @@ fun ConnectScreen(
                 icon = Icons.Outlined.Videocam,
                 brandColor = TwitchPurple,
                 isConnected = isTwitchConnected,
-                onConnectClick = { showTwitchWebView = true }
+                onConnectClick = {
+                    twitchOAuthState = mainViewModel.generateTwitchOAuthState()
+                    showTwitchWebView = true
+                }
             )
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -357,6 +399,8 @@ fun ConnectScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .imePadding()
+                        .navigationBarsPadding()
                         .padding(24.dp)
                 ) {
                     Text(
@@ -438,6 +482,8 @@ fun ConnectScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .imePadding()
+                        .navigationBarsPadding()
                         .padding(24.dp)
                 ) {
                     Text(

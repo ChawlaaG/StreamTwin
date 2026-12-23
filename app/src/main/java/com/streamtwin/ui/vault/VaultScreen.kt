@@ -1,6 +1,12 @@
 package com.streamtwin.ui.vault
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -39,11 +45,26 @@ fun VaultScreen(
 ) {
     val clips by viewModel.clips.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val pendingDeleteIntent by viewModel.pendingDeleteIntent.collectAsState()
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState()
     val scope = rememberCoroutineScope()
     var selectedClip by remember { mutableStateOf<ClipItem?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    val deleteSecurityLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            viewModel.retryPendingDelete()
+        }
+    }
+
+    LaunchedEffect(pendingDeleteIntent) {
+        val intentSender = pendingDeleteIntent ?: return@LaunchedEffect
+        viewModel.clearPendingDeleteIntent()
+        deleteSecurityLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+    }
 
     Scaffold(
         topBar = {
@@ -158,11 +179,15 @@ fun VaultScreen(
                             setDataAndType(clip.uri, "video/mp4")
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
-                        context.startActivity(viewIntent)
+                        try {
+                            context.startActivity(viewIntent)
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, "No video player app found on this device.", Toast.LENGTH_SHORT).show()
+                        }
                         scope.launch { sheetState.hide() }.invokeOnCompletion { selectedClip = null }
                     }
                 )
-                
+
                 ListItem(
                     headlineContent = { Text("Share Clip", fontFamily = Inter, color = OnSurface) },
                     leadingContent = { Icon(Icons.Default.Share, contentDescription = null, tint = LiveGreen) },
@@ -173,7 +198,11 @@ fun VaultScreen(
                             putExtra(Intent.EXTRA_STREAM, clip.uri)
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
-                        context.startActivity(Intent.createChooser(shareIntent, "Share Clip"))
+                        try {
+                            context.startActivity(Intent.createChooser(shareIntent, "Share Clip"))
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, "No app available to share this clip.", Toast.LENGTH_SHORT).show()
+                        }
                         scope.launch { sheetState.hide() }.invokeOnCompletion { selectedClip = null }
                     }
                 )

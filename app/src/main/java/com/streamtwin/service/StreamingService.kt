@@ -4,31 +4,35 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import android.os.PowerManager
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.pedro.common.ConnectChecker
 import com.pedro.rtmp.rtmp.RtmpClient
 import com.streamtwin.MainActivity
 import com.streamtwin.R
-import android.content.pm.ServiceInfo
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
-import android.os.Environment
-import com.streamtwin.util.AppConfig
-import com.streamtwin.data.local.StreamDataStore
 import com.streamtwin.data.local.SecureStorageManager
-import androidx.core.content.ContextCompat
-import android.provider.Settings
+import com.streamtwin.data.local.StreamDataStore
 import com.streamtwin.data.remote.YouTubeApiManager
 import com.streamtwin.data.repository.TwitchRepository
+import com.streamtwin.util.AppConfig
+import com.streamtwin.util.UrlRedactor
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -49,9 +53,11 @@ class StreamingService : Service() {
     private val TAG = "StreamingService"
     private val CHANNEL_ID = "StreamTwinChannel"
 
-    // ── Single encoder / display instance (Master = Twitch) ─────────
+    // ── Single encoder / display instance ───────────────────────────
     private var masterDisplay: MultiRtmpDisplay? = null
     private var intentData: Pair<Int, Intent>? = null
+    private var activeVideoWidth: Int = 1280
+    private var activeVideoHeight: Int = 720
 
     // ── Retry state per platform ────────────────────────────────────
     private var twitchRetryCount = 0
@@ -75,6 +81,10 @@ class StreamingService : Service() {
 
     // Hold the established MediaProjection so the intent token does not expire on Android 14+
     private var activeMediaProjection: MediaProjection? = null
+
+    // Bound chat service connection to elevate chat lifecycle to active FGS priority
+    private var chatServiceConnection: ServiceConnection? = null
+    private var unifiedChatBinder: UnifiedChatService.LocalBinder? = null
 
     // ── Lifecycle ───────────────────────────────────────────────────
 
@@ -107,10 +117,6 @@ class StreamingService : Service() {
                     return START_NOT_STICKY
                 }
                 if (intentData == null) {
-                    // No MediaProjection data — cannot start streaming.
-                    // This happens when the overlay accidentally triggers a stream start
-                    // without a MediaProjection grant (e.g. after process death, or in
-                    // clip-only mode).
                     Log.w(TAG, "START_STREAM_NOW: No MediaProjection data. Cannot start stream.")
                     Handler(Looper.getMainLooper()).post {
                         Toast.makeText(applicationContext, "Please start stream from the app.", Toast.LENGTH_SHORT).show()
@@ -122,44 +128,55 @@ class StreamingService : Service() {
                     Log.d(TAG, "START_STREAM_NOW ignored: Stream is already active or reconnecting.")
                     return START_NOT_STICKY
                 }
-                // Service is already foreground from the initial start; proceed directly.
                 Log.d(TAG, "START_STREAM_NOW: Starting destinations.")
                 startDestinations()
                 return START_NOT_STICKY
             }
-            // Lightweight actions — service is already foreground
             "MUTE_AUDIO" -> {
-                masterDisplay?.disableAudio()
+                StreamStateManager.updateMicMuted(true)
+                masterDisplay?.setMicMuted(true)
                 return START_NOT_STICKY
             }
             "UNMUTE_AUDIO" -> {
-                masterDisplay?.enableAudio()
+                StreamStateManager.updateMicMuted(false)
+                masterDisplay?.setMicMuted(false)
                 return START_NOT_STICKY
             }
             "ENABLE_PRIVACY" -> {
-                Log.d(TAG, "ENABLE_PRIVACY - requires encoder integration")
+                StreamStateManager.updatePrivacyMode(true)
+                masterDisplay?.setPrivacyMode(true, activeVideoWidth, activeVideoHeight)
                 return START_NOT_STICKY
             }
             "DISABLE_PRIVACY" -> {
-                Log.d(TAG, "DISABLE_PRIVACY")
+                StreamStateManager.updatePrivacyMode(false)
+                masterDisplay?.setPrivacyMode(false, activeVideoWidth, activeVideoHeight)
                 return START_NOT_STICKY
             }
             "CREATE_CLIP" -> {
                 clipManager?.saveClip()
                 return START_NOT_STICKY
             }
-            "SET_MIC_VOLUME", "SET_INTERNAL_VOLUME" -> {
-                // Volume actions — handled by encoder, no-op if not streaming
+            "SET_MIC_VOLUME" -> {
+                val vol = intent.getFloatExtra("VOLUME", 1f).coerceIn(0f, 1f)
+                StreamStateManager.updateMicVolume(vol)
+                masterDisplay?.setMicVolume(vol)
+                return START_NOT_STICKY
+            }
+            "SET_INTERNAL_VOLUME" -> {
+                val vol = intent.getFloatExtra("VOLUME", 1f).coerceIn(0f, 1f)
+                StreamStateManager.updateGameVolume(vol)
+                masterDisplay?.setInternalVolume(vol)
                 return START_NOT_STICKY
             }
         }
 
         // ── Below is the initial start with MediaProjection data from LiveScreen ──
-        // This is the ONLY path that calls startForegroundNotification().
-        startForegroundNotification()
+        if (!startForegroundNotification()) {
+            Log.e(TAG, "Unable to enter foreground with mediaProjection type; stopping service.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-        // CRITICAL: Activity.RESULT_OK is -1, so we CANNOT use -1 as the default
-        // sentinel. Use Int.MIN_VALUE to distinguish "extra not provided" from RESULT_OK.
         val resultCode = intent.getIntExtra("RESULT_CODE", Int.MIN_VALUE)
         val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra("DATA", Intent::class.java)
@@ -170,7 +187,7 @@ class StreamingService : Service() {
         val streamKey = intent.getStringExtra("STREAM_KEY") ?: repository.getStreamKey()
         val saveVod = intent.getBooleanExtra("SAVE_VOD", false)
 
-        Log.d(TAG, "onStartCommand: resultCode=$resultCode, data=${data != null}, streamKey=${streamKey?.take(4)}...")
+        Log.d(TAG, "onStartCommand: resultCode=$resultCode, data=${data != null}, streamKey=${UrlRedactor.maskSecret(streamKey)}")
 
         if (resultCode != Int.MIN_VALUE && data != null) {
             currentStreamKey = streamKey ?: ""
@@ -178,20 +195,19 @@ class StreamingService : Service() {
             intentData = resultCode to data
 
             Log.d(TAG, "Starting Overlay services and Destinations")
-            
-            // Proactive check for Overlay permission
+
             if (!Settings.canDrawOverlays(this)) {
-                Log.e(TAG, "Overlay Permission is MISING! Cannot show floating icon.")
+                Log.e(TAG, "Overlay Permission is MISSING! Cannot show floating icon.")
                 Toast.makeText(this, "OVERLAY PERMISSION MISSING: Enable 'Display over other apps' in Settings.", Toast.LENGTH_LONG).show()
             }
 
             try {
-                val overlayIntent = Intent(this, FloatingOverlayService::class.java).apply { action = "SHOW_OVERLAY"; putExtra("OVERLAY_MODE", "STREAM") }
+                val overlayIntent = Intent(this, FloatingOverlayService::class.java).apply {
+                    action = "SHOW_OVERLAY"
+                    putExtra("OVERLAY_MODE", "STREAM")
+                }
                 ContextCompat.startForegroundService(this, overlayIntent)
-                
-                // CRITICAL FIX: Consume the MediaProjection intend immediately on Android 14+
-                // Using the token immediately prevents SecurityException if the user delays
-                // starting the stream via the floating icon.
+
                 val projectionManager = getSystemService(MediaProjectionManager::class.java)
                 activeMediaProjection = projectionManager.getMediaProjection(resultCode, data)
                 activeMediaProjection?.registerCallback(object : MediaProjection.Callback() {
@@ -199,12 +215,10 @@ class StreamingService : Service() {
                         stopStreaming()
                     }
                 }, Handler(Looper.getMainLooper()))
-                
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start Overlay Service or initialize MediaProjection", e)
             }
-            
-            // Don't auto-start streaming — let the user tap the floating icon
+
             Log.d(TAG, "Overlay launched. Waiting for user to tap icon to start stream.")
         } else if (resultCode != Int.MIN_VALUE || data != null) {
             Log.e(TAG, "StreamingService: Started with partial data (resultCode=$resultCode, data=${data != null}).")
@@ -233,13 +247,12 @@ class StreamingService : Service() {
             val fps = streamDataStore.streamFpsFlow.first()
             val bitrate = streamDataStore.streamBitrateFlow.first()
             val youtubeEnabled = streamDataStore.youtubeEnabledFlow.first()
-            
+
             var youtubeKey = ""
             if (youtubeEnabled) {
                 var token = secureStorageManager.youtubeAccessToken
                 val email = secureStorageManager.googleAccountEmail
-                
-                // Refresh token via GoogleAuthUtil if an account is registered
+
                 if (email.isNotEmpty()) {
                     try {
                         val freshToken = withContext(Dispatchers.IO) {
@@ -267,12 +280,12 @@ class StreamingService : Service() {
                         val streamId = streamData.first
                         youtubeRtmpUrl = streamData.second.first
                         youtubeKey = streamData.second.second
-                        youtubeStreamKeyDynamic = youtubeKey // Store for secondary/retry use
-                        
+                        youtubeStreamKeyDynamic = youtubeKey
+
                         val title = streamDataStore.streamTitleFlow.first().ifBlank { "StreamTwin Live Stream" }
                         val categoryField = streamDataStore.selectedGameNameFlow.first()
                         val category = if (categoryField.isEmpty()) "Gaming" else categoryField
-                        
+
                         youtubeBroadcastId = youtubeApiManager.createAndBindBroadcast(token, title, category, streamId)
                         Log.d(TAG, "YouTube Broadcast ID: $youtubeBroadcastId")
                         fetchedFromApi = true
@@ -281,7 +294,6 @@ class StreamingService : Service() {
                     }
                 }
 
-                // Fallback to manual stream key if API retrieval failed or wasn't configured
                 if (!fetchedFromApi && youtubeKey.isEmpty()) {
                     val manualKey = secureStorageManager.youtubeStreamKey
                     if (manualKey.isNotEmpty()) {
@@ -300,16 +312,13 @@ class StreamingService : Service() {
 
             val aspectRatio = streamDataStore.aspectRatioFlow.first()
             val twitchKey = currentStreamKey
-            
-            // ── Read enabled states ──
+
             val twitchEnabled = streamDataStore.twitchEnabledFlow.first()
             val kickEnabled = streamDataStore.kickEnabledFlow.first()
             val kickKey = secureStorageManager.kickStreamKey
             val kickUrl = secureStorageManager.kickRtmpUrl
 
-            Log.d(TAG, "youtubeEnabled: $youtubeEnabled, youtubeKey length: ${youtubeKey.length}")
-            Log.d(TAG, "twitchEnabled: $twitchEnabled, twitchKey length: ${twitchKey.length}")
-            Log.d(TAG, "kickEnabled: $kickEnabled, kickKey length: ${kickKey.length}")
+            Log.d(TAG, "Platforms: twitch=$twitchEnabled(${UrlRedactor.maskSecret(twitchKey)}), youtube=$youtubeEnabled(${UrlRedactor.maskSecret(youtubeKey)}), kick=$kickEnabled(${UrlRedactor.maskSecret(kickKey)})")
 
             val (baseWidth, baseHeight) = when (quality) {
                 "1080p" -> 1920 to 1080
@@ -323,38 +332,27 @@ class StreamingService : Service() {
             } else {
                 baseWidth to baseHeight
             }
+            activeVideoWidth = width
+            activeVideoHeight = height
 
             withContext(Dispatchers.Main) {
                 try {
-                    // ── Select Primary & Secondaries ──
                     secondaryPlatforms.clear()
                     when {
                         twitchEnabled && twitchKey.isNotEmpty() -> {
-                            Log.d(TAG, "Selection: Twitch is Primary")
                             primaryPlatform = "TWITCH"
-                            if (youtubeEnabled && youtubeKey.isNotEmpty()) {
-                                Log.d(TAG, "Selection: YouTube is Secondary")
-                                secondaryPlatforms.add("YOUTUBE")
-                            }
-                            if (kickEnabled && kickKey.isNotEmpty() && kickUrl.isNotEmpty()) {
-                                Log.d(TAG, "Selection: Kick is Secondary")
-                                secondaryPlatforms.add("KICK")
-                            }
+                            if (youtubeEnabled && youtubeKey.isNotEmpty()) secondaryPlatforms.add("YOUTUBE")
+                            if (kickEnabled && kickKey.isNotEmpty() && kickUrl.isNotEmpty()) secondaryPlatforms.add("KICK")
                         }
                         youtubeEnabled && youtubeKey.isNotEmpty() -> {
-                            Log.d(TAG, "Selection: YouTube is Primary")
                             primaryPlatform = "YOUTUBE"
-                            if (kickEnabled && kickKey.isNotEmpty() && kickUrl.isNotEmpty()) {
-                                Log.d(TAG, "Selection: Kick is Secondary")
-                                secondaryPlatforms.add("KICK")
-                            }
+                            if (kickEnabled && kickKey.isNotEmpty() && kickUrl.isNotEmpty()) secondaryPlatforms.add("KICK")
                         }
                         kickEnabled && kickKey.isNotEmpty() && kickUrl.isNotEmpty() -> {
-                            Log.d(TAG, "Selection: Kick is Primary")
                             primaryPlatform = "KICK"
                         }
                         else -> {
-                            Log.e(TAG, "No destinations enabled or keys missing. twitch=($twitchEnabled, key=${twitchKey.isNotEmpty()}), youtube=($youtubeEnabled, key=${youtubeKey.isNotEmpty()}), kick=($kickEnabled, key=${kickKey.isNotEmpty()})")
+                            Log.e(TAG, "No destinations enabled or keys missing.")
                             Handler(Looper.getMainLooper()).post {
                                 Toast.makeText(applicationContext, "Stream failed: No platform is configured. Check Settings.", Toast.LENGTH_LONG).show()
                             }
@@ -363,7 +361,6 @@ class StreamingService : Service() {
                         }
                     }
 
-                    // ── Create single MultiRtmpDisplay (if not already) ──
                     if (masterDisplay == null) {
                         val display = MultiRtmpDisplay(
                             applicationContext,
@@ -372,21 +369,14 @@ class StreamingService : Service() {
                         val vPrep = display.prepareVideo(
                             width, height, fps, bitrate, 0, AppConfig.KEYFRAME_INTERVAL
                         )
-                        val aPrep = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && activeMediaProjection != null) {
-                            Log.d(TAG, "Master Prep: Using Internal Audio Capture (API 29+)")
-                            // When useMaster is true, prepareAudio without a source uses the internal capture
-                            display.prepareAudio(
-                                AppConfig.AUDIO_BITRATE, AppConfig.AUDIO_SAMPLE_RATE,
-                                true, true, true
-                            )
-                        } else {
-                            Log.d(TAG, "Master Prep: Using Microphone Capture")
-                            display.prepareAudio(
-                                android.media.MediaRecorder.AudioSource.MIC,
-                                AppConfig.AUDIO_BITRATE, AppConfig.AUDIO_SAMPLE_RATE,
-                                true, true, true
-                            )
-                        }
+                        val aPrep = display.prepareMixAudio(
+                            existingProjection = activeMediaProjection,
+                            bitrate = AppConfig.AUDIO_BITRATE,
+                            sampleRate = AppConfig.AUDIO_SAMPLE_RATE,
+                            isStereo = true,
+                            echoCanceler = true,
+                            noiseSuppressor = true
+                        )
                         Log.d(TAG, "Master Prep ($primaryPlatform): video=$vPrep, audio=$aPrep")
                         if (!vPrep || !aPrep) {
                             Log.e(TAG, "Master ($primaryPlatform): Preparation failed")
@@ -394,9 +384,14 @@ class StreamingService : Service() {
                             return@withContext
                         }
 
-                        // MediaProjection was already consumed natively in onStartCommand.
-                        // Pedro SG94 might internally cast to projection token, we pass the raw intent again
-                        // as a fallback for internal VirtualDisplay creation.
+                        // Apply current audio/privacy states before streaming starts
+                        display.setMicVolume(StreamStateManager.micVolume.value)
+                        display.setInternalVolume(StreamStateManager.gameVolume.value)
+                        display.setMicMuted(StreamStateManager.isMicMuted.value)
+                        if (StreamStateManager.isPrivacyMode.value) {
+                            display.setPrivacyMode(true, width, height)
+                        }
+
                         try {
                             display.setIntentResult(resCode, resData)
                             masterDisplay = display
@@ -407,7 +402,6 @@ class StreamingService : Service() {
                         }
                     }
 
-                    // ── Register secondary destinations ───────
                     val ytBaseUrl = youtubeRtmpUrl.ifEmpty { "rtmp://a.rtmp.youtube.com/live2" }
                     secondaryPlatforms.forEach { platform ->
                         val url = when (platform) {
@@ -422,7 +416,6 @@ class StreamingService : Service() {
                         }
                     }
 
-                    // ── Start primary stream ────────────────────
                     val masterUrl = when (primaryPlatform) {
                         "TWITCH" -> if (twitchKey.isNotEmpty()) "${AppConfig.RTMP_BASE_URL}$twitchKey" else ""
                         "YOUTUBE" -> if (youtubeKey.isNotEmpty()) "$ytBaseUrl/$youtubeKey" else ""
@@ -434,14 +427,11 @@ class StreamingService : Service() {
                         StreamStateManager.updateDestinationStatus(primaryPlatform, StreamStateManager.ConnectionStatus.FAILED)
                         return@withContext
                     }
-                    val maskedUrl = if (masterUrl.length > 30) masterUrl.take(30) + "..." else masterUrl
-                    Log.d(TAG, "Master URL for $primaryPlatform: $maskedUrl")
+                    Log.d(TAG, "Master URL for $primaryPlatform: ${UrlRedactor.redactRtmpUrl(masterUrl)}")
                     masterDisplay?.startStream(masterUrl)
                     StreamStateManager.updateDestinationStatus(primaryPlatform, StreamStateManager.ConnectionStatus.CONNECTING)
-                    
-                    // Keep screen awake while streaming
-                    acquireWakeLock()
 
+                    acquireWakeLock()
                 } catch (e: Exception) {
                     Log.e(TAG, "Error starting streams", e)
                     StreamStateManager.updateDestinationStatus("TWITCH", StreamStateManager.ConnectionStatus.FAILED)
@@ -450,10 +440,6 @@ class StreamingService : Service() {
         }
     }
 
-    /**
-     * Connect secondary clients.
-     * Called after the Master connects successfully.
-     */
     private fun connectSecondaries() {
         val youtubeKey = youtubeStreamKeyDynamic
         val kickKey = secureStorageManager.kickStreamKey
@@ -467,16 +453,13 @@ class StreamingService : Service() {
                 else -> ""
             }
             if (url.isNotEmpty()) {
-                Log.d(TAG, "Connecting $platform to: $url")
+                Log.d(TAG, "Connecting $platform to: ${UrlRedactor.redactRtmpUrl(url)}")
                 StreamStateManager.updateDestinationStatus(platform, StreamStateManager.ConnectionStatus.CONNECTING)
                 masterDisplay?.connectSecondary(platform, url)
             }
         }
     }
 
-    /**
-     * Retry YouTube independently without affecting Twitch.
-     */
     private fun retryYouTube() {
         youtubeRetryCount++
         if (youtubeRetryCount > MAX_RETRIES) {
@@ -484,11 +467,10 @@ class StreamingService : Service() {
             StreamStateManager.updateDestinationStatus("YOUTUBE", StreamStateManager.ConnectionStatus.FAILED)
             return
         }
-        // Notify UI that YouTube is actively retrying
         StreamStateManager.updateDestinationStatus("YOUTUBE", StreamStateManager.ConnectionStatus.RETRYING)
         val backoffTime = (Math.pow(2.0, youtubeRetryCount.toDouble()) * 1000).toLong()
         Log.d(TAG, "YouTube: Retry #$youtubeRetryCount/$MAX_RETRIES in ${backoffTime}ms")
-        
+
         Handler(Looper.getMainLooper()).postDelayed({
             if (StreamStateManager._isLive.value) {
                 if (primaryPlatform == "YOUTUBE") {
@@ -507,19 +489,12 @@ class StreamingService : Service() {
         }, backoffTime)
     }
 
-    /**
-     * Retry Twitch. Since Twitch is the Master stream, a retry reconnects
-     * the entire primary RtmpClient but does NOT recreate the encoder.
-     * If Twitch exceeds max retries, it marks FAILED but does NOT stop
-     * the service — YouTube may still be streaming (true failover).
-     */
     private fun retryTwitch() {
         twitchRetryCount++
         if (twitchRetryCount > MAX_RETRIES) {
             Log.e(TAG, "Twitch: Max retries ($MAX_RETRIES) exceeded. Marking failed.")
             StreamStateManager.updateDestinationStatus("TWITCH", StreamStateManager.ConnectionStatus.FAILED)
             StreamStateManager._isLive.value = false
-            // Only stop everything if no other platforms are streaming
             val anySecondaryAlive = secondaryPlatforms.any { masterDisplay?.isSecondaryStreaming(it) == true }
             if (!anySecondaryAlive) {
                 Log.d(TAG, "No platforms alive. Stopping service.")
@@ -527,7 +502,6 @@ class StreamingService : Service() {
             }
             return
         }
-        // Notify UI that Twitch is actively retrying
         StreamStateManager.updateDestinationStatus("TWITCH", StreamStateManager.ConnectionStatus.RETRYING)
         val backoffTime = (Math.pow(2.0, twitchRetryCount.toDouble()) * 1000).toLong()
         Log.d(TAG, "Twitch: Retry #$twitchRetryCount/$MAX_RETRIES in ${backoffTime}ms")
@@ -546,7 +520,7 @@ class StreamingService : Service() {
     private fun createConnectChecker(name: String): ConnectChecker {
         return object : ConnectChecker {
             override fun onConnectionStarted(url: String) {
-                Log.d(TAG, "CHECKER: $name connection started")
+                Log.d(TAG, "CHECKER: $name connection started (${UrlRedactor.redactRtmpUrl(url)})")
             }
 
             override fun onConnectionSuccess() {
@@ -593,20 +567,12 @@ class StreamingService : Service() {
                     action = "SHOW_OVERLAY"
                     putExtra("OVERLAY_MODE", "STREAM")
                 }
-                applicationContext.startService(overlayIntent)
+                ContextCompat.startForegroundService(applicationContext, overlayIntent)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to update Overlay Service", e)
             }
-            
-            // Start Unified Chat Service based on enabled platforms
-            val chatIntent = Intent(applicationContext, UnifiedChatService::class.java).apply {
-                action = "START_CHAT"
-                putExtra("TWITCH_ENABLED", primaryPlatform == "TWITCH" || secondaryPlatforms.contains("TWITCH"))
-                putExtra("YOUTUBE_ENABLED", primaryPlatform == "YOUTUBE" || secondaryPlatforms.contains("YOUTUBE"))
-                putExtra("KICK_ENABLED", primaryPlatform == "KICK" || secondaryPlatforms.contains("KICK"))
-            }
-            startService(chatIntent)
-            
+
+            bindUnifiedChat()
             acquireWakeLock()
 
             serviceScope?.let { scope ->
@@ -631,9 +597,6 @@ class StreamingService : Service() {
             }
 
             connectSecondaries()
-            
-            // ── CRITICAL: Re-sync headers for YouTube/Twitch Primary ──
-            // If the encoder was already running, the new connection missed the SPS/PPS.
             masterDisplay?.syncPrimary()
         } else {
             Log.d(TAG, "$name connected successfully as secondary")
@@ -646,6 +609,43 @@ class StreamingService : Service() {
                 youtubeApiManager.transitionToLive(secureStorageManager.youtubeAccessToken, youtubeBroadcastId!!)
             }
         }
+    }
+
+    private fun bindUnifiedChat() {
+        val twitchOn = primaryPlatform == "TWITCH" || secondaryPlatforms.contains("TWITCH")
+        val youtubeOn = primaryPlatform == "YOUTUBE" || secondaryPlatforms.contains("YOUTUBE")
+        val kickOn = primaryPlatform == "KICK" || secondaryPlatforms.contains("KICK")
+
+        if (unifiedChatBinder != null) {
+            unifiedChatBinder?.startChats(twitchOn, youtubeOn, kickOn)
+            return
+        }
+
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val binder = service as? UnifiedChatService.LocalBinder ?: return
+                unifiedChatBinder = binder
+                binder.startChats(twitchOn, youtubeOn, kickOn)
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                unifiedChatBinder = null
+                chatServiceConnection = null
+            }
+        }
+        val intent = Intent(this, UnifiedChatService::class.java)
+        if (bindService(intent, conn, Context.BIND_AUTO_CREATE)) {
+            chatServiceConnection = conn
+        }
+    }
+
+    private fun unbindUnifiedChat() {
+        unifiedChatBinder?.stopChats()
+        unifiedChatBinder = null
+        chatServiceConnection?.let { conn ->
+            runCatching { unbindService(conn) }
+        }
+        chatServiceConnection = null
     }
 
     private fun onConnectionFailed(name: String, reason: String) {
@@ -663,16 +663,8 @@ class StreamingService : Service() {
         StreamStateManager.updateDestinationStatus(name, StreamStateManager.ConnectionStatus.DISCONNECTED)
 
         when (name) {
-            "TWITCH" -> {
-                if (StreamStateManager._isLive.value) {
-                    retryTwitch()
-                }
-            }
-            "YOUTUBE" -> {
-                if (StreamStateManager._isLive.value) {
-                    retryYouTube()
-                }
-            }
+            "TWITCH" -> if (StreamStateManager._isLive.value) retryTwitch()
+            "YOUTUBE" -> if (StreamStateManager._isLive.value) retryYouTube()
         }
     }
 
@@ -715,23 +707,27 @@ class StreamingService : Service() {
         youtubeStreamKeyDynamic = ""
         serviceScope?.cancel()
         releaseWakeLock()
-        // Use the STOP_OVERLAY action so FloatingOverlayService resets savedMode before stopping.
-        try {
-            startService(Intent(this, FloatingOverlayService::class.java).apply { action = "STOP_OVERLAY" })
-        } catch (e: Exception) {
-            // Fallback: direct stop if startService fails (e.g. empty back-stack)
-            stopService(Intent(this, FloatingOverlayService::class.java))
-        }
-        startService(Intent(this, UnifiedChatService::class.java).apply { action = "STOP_CHAT" })
-        stopForeground(true)
+        FloatingOverlayService.stop(this)
+        unbindUnifiedChat()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     // ── Notification ────────────────────────────────────────────────
 
-    private fun startForegroundNotification() {
-        val pendingIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val stopPendingIntent = PendingIntent.getService(this, 1, Intent(this, StreamingService::class.java).apply { action = "STOP_STREAM" }, PendingIntent.FLAG_IMMUTABLE)
+    private fun startForegroundNotification(): Boolean {
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, StreamingService::class.java).apply { action = "STOP_STREAM" },
+            PendingIntent.FLAG_IMMUTABLE
+        )
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("StreamTwin is streaming")
             .setContentText("Broadcasting live")
@@ -742,26 +738,18 @@ class StreamingService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
-        
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Use MEDIA_PROJECTION only. Do NOT add FOREGROUND_SERVICE_TYPE_MICROPHONE here:
-                // Android 12+ requires the app to be in a foreground-eligible state when using the
-                // microphone FGS type, but the MediaProjection dialog backgrounds the activity
-                // at the exact moment startForeground() is called, causing a SecurityException.
-                // Audio capture via RTMP / AudioRecord / Pedro SDK does not require the FGS type.
-                startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+        return try {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             } else {
-                startForeground(1, notification)
+                0
             }
+            ServiceCompat.startForeground(this, 1, notification, fgsType)
+            true
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start foreground: ${e.message}")
-            try {
-                // Last-resort: try without any FGS type
-                startForeground(1, notification)
-            } catch (e2: Exception) {
-                Log.e(TAG, "Completely failed to start foreground", e2)
-            }
+            Log.e(TAG, "Failed to start foreground with mediaProjection type: ${e.message}", e)
+            false
         }
     }
 
@@ -782,13 +770,10 @@ class StreamingService : Service() {
     private fun acquireWakeLock() {
         if (wakeLock == null) {
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-            // Use PARTIAL_WAKE_LOCK to keep CPU alive even if screen turns off.
-            // Combined with ON_AFTER_RELEASE (though behavior varies by OS) and custom TAG.
             wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StreamTwin:StreamingWakeLock")
         }
         if (wakeLock?.isHeld == false) {
-            // No timeout (or very long one) to prevent locking during long streams
-            wakeLock?.acquire(24 * 60 * 60 * 1000L) // 24 hours
+            wakeLock?.acquire(24 * 60 * 60 * 1000L)
             Log.d(TAG, "WakeLock acquired (Partial)")
         }
     }

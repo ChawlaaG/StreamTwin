@@ -1,9 +1,11 @@
 package com.streamtwin.ui.vault
 
+import android.app.RecoverableSecurityException
 import android.content.Context
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
-import android.os.Environment
+import android.os.Build
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -26,6 +28,11 @@ class VaultViewModel @Inject constructor(
 
     private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading
+
+    private val _pendingDeleteIntent = MutableStateFlow<IntentSender?>(null)
+    val pendingDeleteIntent: StateFlow<IntentSender?> = _pendingDeleteIntent
+
+    private var clipPendingSecurityApproval: ClipItem? = null
 
     init {
         loadClips()
@@ -127,10 +134,36 @@ class VaultViewModel @Inject constructor(
         }
     }
 
+    fun clearPendingDeleteIntent() {
+        _pendingDeleteIntent.value = null
+    }
+
+    fun retryPendingDelete() {
+        val clip = clipPendingSecurityApproval ?: return
+        clipPendingSecurityApproval = null
+        deleteClip(clip)
+    }
+
     fun deleteClip(clip: ClipItem) {
         viewModelScope.launch(Dispatchers.IO) {
-            if (clip.file.exists()) {
-                clip.file.delete()
+            try {
+                val deletedRows = context.contentResolver.delete(clip.uri, null, null)
+                if (deletedRows > 0) {
+                    loadClips()
+                    return@launch
+                }
+            } catch (e: SecurityException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && e is RecoverableSecurityException) {
+                    clipPendingSecurityApproval = clip
+                    _pendingDeleteIntent.value = e.userAction.actionIntent.intentSender
+                    return@launch
+                }
+                e.printStackTrace()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+
+            if (clip.file.exists() && clip.file.delete()) {
                 loadClips()
             }
         }

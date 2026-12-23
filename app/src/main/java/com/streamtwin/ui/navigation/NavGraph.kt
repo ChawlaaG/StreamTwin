@@ -67,6 +67,9 @@ fun NavGraph(
                     navController.navigate(Screen.Home.route + "?startMode=STREAMING") {
                         popUpTo(Screen.Connect.route) { inclusive = true }
                     }
+                },
+                onNavigateToSettings = {
+                    navController.navigate(Screen.Settings.route)
                 }
             )
         }

@@ -5,16 +5,22 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.os.Process
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.streamtwin.data.local.SecureStorageManager
 import com.streamtwin.data.local.StreamDataStore
+import com.streamtwin.data.local.StreamTwinSecurePrefs
 import com.streamtwin.data.repository.TwitchRepository
 import com.streamtwin.domain.model.TwitchUser
 import com.streamtwin.domain.usecase.GetTwitchUserUseCase
 import com.streamtwin.service.AppLaunchMonitorService
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -30,7 +36,8 @@ class SettingsViewModel @Inject constructor(
     private val repository: TwitchRepository,
     private val getTwitchUserUseCase: GetTwitchUserUseCase,
     private val streamDataStore: StreamDataStore,
-    private val secureStorageManager: SecureStorageManager
+    private val secureStorageManager: SecureStorageManager,
+    private val securePrefs: StreamTwinSecurePrefs
 ) : ViewModel() {
 
     private val _twitchUser = MutableStateFlow<TwitchUser?>(null)
@@ -147,6 +154,11 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun generateTwitchOAuthState(): String = securePrefs.generateAndSaveOAuthState()
+
+    fun verifyAndConsumeTwitchOAuthState(state: String?): Boolean =
+        securePrefs.consumeAndVerifyOAuthState(state)
+
     fun disconnect() {
         repository.logout()
         secureStorageManager.clearAll()
@@ -155,6 +167,22 @@ class SettingsViewModel @Inject constructor(
         youtubeStreamKey.value = ""
         youtubeRtmpUrl.value = "rtmp://a.rtmp.youtube.com/live2"
         _twitchUser.value = null
+
+        runCatching {
+            val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN).build()
+            GoogleSignIn.getClient(appContext, gso).signOut()
+        }
+
+        viewModelScope.launch(Dispatchers.Main) {
+            runCatching {
+                CookieManager.getInstance().apply {
+                    removeAllCookies(null)
+                    flush()
+                }
+                WebStorage.getInstance().deleteAllData()
+            }
+        }
+
         viewModelScope.launch {
             streamDataStore.saveTwitchEnabled(false)
             streamDataStore.saveYoutubeEnabled(false)

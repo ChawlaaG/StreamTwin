@@ -23,6 +23,19 @@ object StreamStateManager {
     val _droppedFrames = MutableStateFlow(0)
     val droppedFrames: StateFlow<Int> = _droppedFrames
     
+    // Live audio & privacy controls state (shared with FloatingOverlayService)
+    private val _micVolume = MutableStateFlow(1f)
+    val micVolume: StateFlow<Float> = _micVolume
+
+    private val _gameVolume = MutableStateFlow(1f)
+    val gameVolume: StateFlow<Float> = _gameVolume
+
+    private val _isMicMuted = MutableStateFlow(false)
+    val isMicMuted: StateFlow<Boolean> = _isMicMuted
+
+    private val _isPrivacyMode = MutableStateFlow(false)
+    val isPrivacyMode: StateFlow<Boolean> = _isPrivacyMode
+
     // Post-Stream Summary Data
     val _peakBitrate = MutableStateFlow(0)
     val _clipsSaved = MutableStateFlow(0)
@@ -39,6 +52,22 @@ object StreamStateManager {
 
     fun saveStreamTitle(title: String) {
         _streamTitle.value = title
+    }
+
+    fun updateMicVolume(volume: Float) {
+        _micVolume.value = volume.coerceIn(0f, 1f)
+    }
+
+    fun updateGameVolume(volume: Float) {
+        _gameVolume.value = volume.coerceIn(0f, 1f)
+    }
+
+    fun updateMicMuted(muted: Boolean) {
+        _isMicMuted.value = muted
+    }
+
+    fun updatePrivacyMode(enabled: Boolean) {
+        _isPrivacyMode.value = enabled
     }
 
     fun updateDestinationStatus(destination: String, status: ConnectionStatus) {
@@ -102,6 +131,10 @@ object StreamStateManager {
         _droppedFrames.value = 0
         _clipsSaved.value = 0
         bitrateReadings.clear()
+        _micVolume.value = 1f
+        _gameVolume.value = 1f
+        _isMicMuted.value = false
+        _isPrivacyMode.value = false
         _streamHealth.value = StreamHealth.EXCELLENT
         _destinationStatuses.value = mapOf(
             "TWITCH" to ConnectionStatus.DISCONNECTED,
